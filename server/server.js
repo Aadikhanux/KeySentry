@@ -10,6 +10,7 @@ import apiRouter from './routes/api.js';
 
 import { initDb, getDb } from './services/db.js';
 import { startPollingWorker } from './services/githubService.js';
+import { drainPushQueue } from './services/pushQueue.js';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -18,6 +19,7 @@ const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:3000';
 app.use(cors({ origin: CLIENT_URL, credentials: true }));
 
 app.use('/api/webhook', express.json({
+  limit: '25mb',
   verify: (req, res, buf) => {
     req.rawBody = buf;
   }
@@ -76,6 +78,8 @@ async function startServer() {
     });
 
     startPollingWorker(io);
+    drainPushQueue(io).catch(console.error);
+    setInterval(() => drainPushQueue(io).catch(console.error), 15000);
   } catch (error) {
     console.error('Failed to start server:', error);
     process.exit(1);

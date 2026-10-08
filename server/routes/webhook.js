@@ -1,6 +1,6 @@
 import express from 'express';
 import crypto from 'crypto';
-import { processWebhookPush } from '../services/githubService.js';
+import { enqueuePush, drainPushQueue } from '../services/pushQueue.js';
 
 export default function webhookRouter(io) {
   const router = express.Router();
@@ -37,11 +37,13 @@ export default function webhookRouter(io) {
     if (req.headers['x-github-event'] === 'ping') return res.json({ success: true });
     if (req.headers['x-github-event'] !== 'push') return res.status(202).json({ ignored: true });
     if (!req.body.repository?.full_name || !Array.isArray(req.body.commits)) return res.status(400).json({ error: 'Invalid push payload' });
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(req.body.repository.full_name) || req.body.commits.some(c => typeof c.id !== 'string' || !/^[a-f0-9]{40}$/i.test(c.id) || ['added', 'modified'].some(key => c[key] !== undefined && (!Array.isArray(c[key]) || c[key].some(file => typeof file !== 'string'))))) return res.status(400).json({ error: 'Invalid commit or file list' });
     try {
-      const result = await processWebhookPush(req.body, io);
-      return res.status(200).json({ success: true, result });
+      const jobId = await enqueuePush(req.body);
+      res.status(202).json({ success: true, jobId });
+      drainPushQueue(io).catch(error => console.error('Push queue failed:', error.message));
     } catch (error) {
-      console.error('Error processing webhook:', error);
+      console.error('Error processing webhook:', error.message);
       return res.status(500).json({ success: false, error: 'Internal Server Error' });
     }
   });

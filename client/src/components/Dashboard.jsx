@@ -8,6 +8,7 @@ import SimulateButton from './SimulateButton';
 import PRIndicator from './PRIndicator';
 import { useState } from 'react';
 import Settings from './Settings';
+import RepositoryScan from './RepositoryScan';
 import { Search, Download, ArrowUpRight, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 
 export default function Dashboard() {
@@ -48,6 +49,7 @@ export default function Dashboard() {
           <aside className="dashboard-aside">
             <div className="workspace-note"><div className="note-icon"><ShieldCheck size={20} /></div><p className="eyebrow">CONNECTED PROTECTION</p><h3>Stay ahead of exposure.</h3><p>Review findings, trace their source, and rotate exposed credentials.</p><div className="note-footer"><span className={`status-dot ${isConnected ? 'connected' : ''}`} />{isConnected ? 'Live updates connected' : 'Waiting for connection'}</div></div>
             <div id="monitoring"><Settings /></div>
+            <RepositoryScan />
             <SimulateButton onSimulate={simulateAttack} />
             <PRIndicator prs={prs} />
           </aside>

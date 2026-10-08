@@ -2,11 +2,27 @@
 import crypto from 'crypto';
 import { getDb } from '../services/db.js';
 import { scanContent } from '../services/detector.js';
+import { getReadiness } from '../services/readiness.js';
+import { scanRepositoryNow } from '../services/githubService.js';
 
 const asyncRoute = handler => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 
 export default function apiRouter(io) {
   const router = express.Router();
+  router.get('/readiness', (req, res) => res.json(getReadiness()));
+  router.post('/scan-repository', asyncRoute(async (req, res) => {
+    const repo = req.body?.repo;
+    if (typeof repo !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return res.status(400).json({ error: 'Choose an owner/repository to scan' });
+    try { res.json(await scanRepositoryNow(repo, io)); }
+    catch (error) {
+      const remaining = error.response?.headers?.['x-ratelimit-remaining'];
+      const reset = Number(error.response?.headers?.['x-ratelimit-reset']);
+      const limited = remaining === '0' || error.status === 429;
+      const resetTime = reset ? new Date(reset * 1000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) + ' IST' : null;
+      const message = limited ? `GitHub API rate limit reached.${resetTime ? ` Resets at ${resetTime}.` : ''} Configure a GitHub token in server/.env and restart the backend.` : error.status === 401 ? 'GitHub token is invalid or expired. Update server/.env and restart the backend.' : error.status === 404 ? 'Repository not found or inaccessible. Check its name and GitHub token permissions.' : error.status === 403 ? 'GitHub denied access. Check token permissions and any organization authorization requirements.' : 'Repository scan failed. Check backend connectivity and GitHub access.';
+      res.status(error.status === 404 ? 404 : 502).json({ error: message });
+    }
+  }));
 
   router.get('/threats', asyncRoute(async (req, res) => {
     const db = getDb();
@@ -62,6 +78,7 @@ export default function apiRouter(io) {
     const allowed = ['entropyThreshold', 'criticalEntropyThreshold', 'watchedRepos', 'discordWebhook', 'slackWebhook', 'autoRemediate'];
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).some(key => !allowed.includes(key))) return res.status(400).json({ error: 'Unknown configuration field' });
     const config = { ...db.data.config, ...req.body };
+    if (Array.isArray(config.watchedRepos)) config.watchedRepos = [...new Set(config.watchedRepos.map(repo => typeof repo === 'string' ? repo.trim().replace(/^https?:\/\/(?:www\.)?github\.com\//i, '').replace(/\/$/, '').replace(/\.git$/i, '') : repo))];
     if (![config.entropyThreshold, config.criticalEntropyThreshold].every(n => typeof n === 'number' && Number.isFinite(n) && n > 0 && n <= 8) || config.entropyThreshold > config.criticalEntropyThreshold) return res.status(400).json({ error: 'Entropy thresholds must be between 0 and 8, with critical at least high' });
     if (!Array.isArray(config.watchedRepos) || config.watchedRepos.length > 50 || config.watchedRepos.some(repo => typeof repo !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo))) return res.status(400).json({ error: 'Use owner/repository names, up to 50 repositories' });
     if (typeof config.autoRemediate !== 'boolean') return res.status(400).json({ error: 'autoRemediate must be a boolean' });
@@ -74,7 +91,7 @@ export default function apiRouter(io) {
       }
     }
     if (!db.data.config) db.data.config = {};
-    db.data.config = { ...db.data.config, ...req.body };
+    db.data.config = config;
     await db.write();
     
     // Broadcast config update to clients (optional but good for sync)

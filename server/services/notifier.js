@@ -88,8 +88,20 @@ export async function sendSlackAlert(threat) {
 
 export async function dispatchAlerts(threat) {
   const promises = [];
-  if (webhook('discord')) promises.push(sendDiscordAlert(threat));
-  if (webhook('slack')) promises.push(sendSlackAlert(threat));
+  const channels = [];
+  // Retry failed channels individually; never resend an already delivered channel.
+  const retry = async send => {
+    for (let attempt = 1; ; attempt++) {
+      try { await send(threat); return; }
+      catch (error) {
+        const status = error.response?.status;
+        if (attempt >= 3 || (status && status !== 429 && status < 500)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 250 * attempt));
+      }
+    }
+  };
+  if (webhook('discord')) { channels.push('discord'); promises.push(retry(sendDiscordAlert)); }
+  if (webhook('slack')) { channels.push('slack'); promises.push(retry(sendSlackAlert)); }
   
   if (promises.length === 0) return { status: 'unconfigured' };
   
@@ -99,5 +111,5 @@ export async function dispatchAlerts(threat) {
       console.error('Alert dispatch failed:', result.reason?.message);
     }
   });
-  return { status: results.every(result => result.status === 'fulfilled') ? 'sent' : 'failed' };
+  return { status: results.every(result => result.status === 'fulfilled') ? 'sent' : 'failed', channels: Object.fromEntries(results.map((result, index) => [channels[index], result.status === 'fulfilled' ? 'sent' : 'failed'])) };
 }

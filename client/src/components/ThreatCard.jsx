@@ -18,6 +18,13 @@ export default function ThreatCard({ threat, index }) {
     return `${Math.floor(diff / 86400)}d ago`;
   };
   const timeAgo = getTimeAgo(threat.timestamp);
+  const formatDateTime = value => {
+    const date = new Date(value);
+    if (!value || Number.isNaN(date.getTime())) return null;
+    return new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }).format(date) + ' IST';
+  };
+  const detectedAt = formatDateTime(threat.timestamp);
+  const committedAt = formatDateTime(threat.commitTimestamp);
   
   const entropyRatio = Math.min((threat.entropy / 6.0) * 100, 100);
 
@@ -61,6 +68,10 @@ export default function ThreatCard({ threat, index }) {
       </div>
 
       {/* Bottom Row */}
+      <div className="text-xs text-soc-muted space-y-1 mb-3 border-t border-white/5 pt-3">
+        <p>{threat.source === 'simulation' ? 'Demo tested' : 'Detected'}: {detectedAt ? <time dateTime={threat.timestamp}>{detectedAt}</time> : 'Time unavailable'}</p>
+        {threat.source !== 'simulation' && <p>Committed: {committedAt ? <time dateTime={threat.commitTimestamp}>{committedAt}</time> : 'Not recorded for this detection'}</p>}
+      </div>
       {threat.commit && <a className="text-xs text-soc-info font-mono" href={`https://github.com/${threat.repo}/commit/${threat.commit}`} target="_blank" rel="noopener noreferrer">Commit {threat.commit.slice(0, 7)}</a>}
       {threat.source === 'simulation' && <span className="ml-3 text-xs text-soc-warning">Demo data</span>}
       {threat.alertStatus && <span className="ml-3 text-xs text-soc-muted">Alert: {threat.alertStatus}</span>}

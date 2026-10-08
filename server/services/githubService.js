@@ -7,8 +7,19 @@ import crypto from 'crypto';
 
 let processing = Promise.resolve();
 
-export async function fetchFileContent(owner, repo, path, ref) {
-  const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN });
+export async function scanRepositoryNow(repoFullName, io, github = new Octokit({ auth: process.env.GITHUB_TOKEN, request: { timeout: 15000 } })) {
+  const [owner, repo] = repoFullName.split('/');
+  const { data: repository } = await github.repos.get({ owner, repo });
+  const { data: latest } = await github.repos.getCommit({ owner, repo, ref: repository.default_branch });
+  const files = await github.paginate(github.repos.getCommit, { owner, repo, ref: latest.sha, per_page: 100 }, response => response.data.files || []);
+  const db = getDb();
+  const alreadyScanned = (db.data.processedCommits || []).includes(`${repoFullName}:${latest.sha}`);
+  await processWebhookPush({ repository: { full_name: repoFullName, default_branch: repository.default_branch }, commits: [{ id: latest.sha, timestamp: latest.commit.committer?.date || latest.commit.author?.date, author: latest.commit.author, added: files.filter(f => f.status === 'added').map(f => f.filename), modified: files.filter(f => ['modified', 'renamed', 'copied', 'changed'].includes(f.status)).map(f => f.filename) }] }, io, github);
+  const findings = db.data.threats.filter(t => t.repo === repoFullName && t.commit === latest.sha && t.source === 'github');
+  return { repo: repoFullName, commit: latest.sha, scannedAt: new Date().toISOString(), files: files.filter(f => f.status !== 'removed').length, findings: findings.length, alreadyScanned };
+}
+
+export async function fetchFileContent(owner, repo, path, ref, octokit = new Octokit({ auth: process.env.GITHUB_TOKEN, request: { timeout: 15000 } })) {
   try {
     const response = await octokit.repos.getContent({
       owner,
@@ -26,13 +37,13 @@ export async function fetchFileContent(owner, repo, path, ref) {
   }
 }
 
-export function processWebhookPush(payload, io) {
-  const task = processing.then(() => processPush(payload, io));
+export function processWebhookPush(payload, io, github) {
+  const task = processing.then(() => processPush(payload, io, github));
   processing = task.catch(() => {});
   return task;
 }
 
-async function processPush(payload, io) {
+async function processPush(payload, io, github) {
   const findings = [];
   const db = getDb();
   const repoFullName = payload.repository.full_name;
@@ -44,13 +55,14 @@ async function processPush(payload, io) {
     db.data.processedCommits ||= [];
     const commitKey = `${repoFullName}:${commit.id}`;
     if (db.data.processedCommits.includes(commitKey)) continue;
-    const filesToScan = [...(commit.added || []), ...(commit.modified || [])];
+    const filesToScan = [...new Set([...(commit.added || []), ...(commit.modified || [])])];
     
     for (const filePath of filesToScan) {
       if (binaryExtensions.some(ext => filePath.toLowerCase().endsWith(ext))) continue;
+      if (/(^|\/)(node_modules|dist|build)\//i.test(filePath) || /(?:package-lock\.json|\.map|\.min\.js)$/i.test(filePath)) continue;
       
       const startTime = Date.now();
-      const content = await fetchFileContent(owner, repo, filePath, commit.id);
+      const content = await fetchFileContent(owner, repo, filePath, commit.id, github);
       if (!content) continue;
       
       const fileFindings = scanContent(content, filePath);
@@ -66,6 +78,7 @@ async function processPush(payload, io) {
           author: commit.author ? commit.author.name : 'Unknown',
           latencyMs: latency,
           timestamp: new Date().toISOString(),
+          commitTimestamp: commit.timestamp || commit.author?.date || null,
           status: 'Open'
         };
         if (db.data.threats.some(t => t.repo === repoFullName && t.commit === commit.id && t.filePath === filePath && t.line === finding.line && t.keyType === finding.keyType)) continue;
@@ -74,7 +87,7 @@ async function processPush(payload, io) {
         db.data.stats.totalLatencyMs += latency;
         db.data.stats.avgLatencyMs = db.data.stats.totalLatencyMs / db.data.threats.filter(t => t.source !== 'simulation').length;
         
-        db.data.stats.compromisedRepos = new Set(db.data.threats.map(t => t.repo)).size;
+        db.data.stats.compromisedRepos = new Set(db.data.threats.filter(t => t.source === 'github').map(t => t.repo)).size;
         
         await db.write();
         findings.push(threat);
@@ -82,12 +95,14 @@ async function processPush(payload, io) {
           io.emit('new-threat', threat);
         }
         
-        // Dispatch external alerts asynchronously
-        dispatchAlerts(threat).then(async result => {
+        // Record delivery before acknowledging the processed commit.
+        {
+          const result = await dispatchAlerts(threat);
           threat.alertStatus = result.status;
+          threat.alertChannels = result.channels || {};
           await db.write();
           io?.emit('threat-update', threat);
-        }).catch(err => console.error(err));
+        }
         
         // Trigger auto-remediation if Critical/High and enabled
         if (db.data.config?.autoRemediate === true && process.env.ENABLE_AUTO_REMEDIATION === 'true') {
@@ -119,7 +134,7 @@ async function processPush(payload, io) {
 
 export async function startPollingWorker(io, intervalMs = 15000) {
   const lastSeenSha = new Map(Object.entries(getDb().data.pollingCursors || {}));
-  const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN });
+  const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN, request: { timeout: 15000 } });
   
   let busy = false;
   const poll = async () => {
@@ -157,15 +172,15 @@ export async function startPollingWorker(io, intervalMs = 15000) {
             if (!previousSha && newCommits.length === 1) break;
             if (c.sha === previousSha) break;
             
-            const { data: commitDetail } = await octokit.repos.getCommit({
-              owner, repo, ref: c.sha
-            });
+            const filePages = await octokit.paginate(octokit.repos.getCommit, { owner, repo, ref: c.sha, per_page: 100 }, response => response.data.files || []);
+            const commitDetail = { sha: c.sha, commit: c.commit, files: filePages };
             
             newCommits.push({
               id: commitDetail.sha,
               author: commitDetail.commit.author,
+              timestamp: commitDetail.commit.committer?.date || commitDetail.commit.author?.date || null,
               added: commitDetail.files.filter(f => f.status === 'added').map(f => f.filename),
-              modified: commitDetail.files.filter(f => f.status === 'modified').map(f => f.filename)
+              modified: commitDetail.files.filter(f => ['modified', 'renamed', 'copied', 'changed'].includes(f.status)).map(f => f.filename)
             });
           }
           

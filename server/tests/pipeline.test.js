@@ -10,7 +10,9 @@ import { initDb, getDb } from '../services/db.js';
 import apiRouter from '../routes/api.js';
 import webhookRouter from '../routes/webhook.js';
 import { dispatchAlerts } from '../services/notifier.js';
-import { processWebhookPush } from '../services/githubService.js';
+import { processWebhookPush, scanRepositoryNow } from '../services/githubService.js';
+import { getReadiness } from '../services/readiness.js';
+import { enqueuePush, drainPushQueue } from '../services/pushQueue.js';
 
 test('Local API, webhook and alert pipeline', async t => {
   const originalDirectory = process.cwd();
@@ -74,6 +76,64 @@ test('Local API, webhook and alert pipeline', async t => {
         for (const value of [threat.repo, threat.commit, threat.filePath, threat.keyType]) assert.ok(JSON.stringify(payload).includes(value));
         assert.equal(options.timeout, 10000);
       }
+    });
+    await t.test('Real commit pipeline fetches the exact SHA, detects, alerts, and deduplicates', async () => {
+      const credential = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijkl';
+      const requests = [];
+      axios.post = async (...args) => { requests.push(args); return { status: 200 }; };
+      const fetched = [];
+      const github = { repos: { getContent: async options => { fetched.push(options); return { data: { content: Buffer.from(`token = "${credential}"`).toString('base64') } }; } } };
+      const payload = { repository: { full_name: 'local/commit-pipeline' }, commits: [{ id: 'real-path-sha', author: { name: 'Local tester' }, added: ['config.js', 'node_modules/ignored.js'], modified: ['config.js'] }] };
+      const findings = await processWebhookPush(payload, io, github);
+      assert.equal(findings.length, 1);
+      assert.equal(fetched.length, 1);
+      assert.equal(fetched[0].ref, 'real-path-sha');
+      assert.equal(findings[0].alertStatus, 'sent');
+      assert.deepEqual(findings[0].alertChannels, { discord: 'sent', slack: 'sent' });
+      assert.equal(requests.length, 2);
+      assert.ok(!JSON.stringify(getDb().data).includes(credential));
+      assert.deepEqual(await processWebhookPush(payload, io, github), []);
+      assert.equal(requests.length, 2);
+    });
+    await t.test('Transient alert failures retry the failed channel only', async () => {
+      let discordCalls = 0;
+      let slackCalls = 0;
+      axios.post = async url => {
+        if (url.includes('discord.com')) { discordCalls++; if (discordCalls === 1) throw Object.assign(new Error('Temporary failure'), { response: { status: 503 } }); }
+        else slackCalls++;
+        return { status: 200 };
+      };
+      const result = await dispatchAlerts({ keyType: 'Generic Token', entropy: 4.5, severity: 'High' });
+      assert.equal(result.status, 'sent');
+      assert.equal(discordCalls, 2);
+      assert.equal(slackCalls, 1);
+    });
+    await t.test('Readiness describes missing configuration without revealing credentials', () => {
+      const report = getReadiness();
+      assert.equal(report.readyForPollingTest, false);
+      assert.ok(report.missing.some(message => message.includes('owner/repository')));
+      assert.ok(!JSON.stringify(report).includes('services/local/mock'));
+    });
+    await t.test('Webhook queue persists sanitized jobs and drains successful work', async () => {
+      const jobId = await enqueuePush({ repository: { full_name: 'local/queue' }, commits: [{ id: 'queued-sha', message: 'Do not persist this message', added: ['config.js'] }] });
+      assert.equal(getDb().data.pendingPushes[0].id, jobId);
+      assert.ok(!JSON.stringify(getDb().data.pendingPushes).includes('Do not persist'));
+      let processed = false;
+      await drainPushQueue(io, async payload => { processed = true; assert.equal(payload.repository.full_name, 'local/queue'); });
+      assert.equal(processed, true);
+      assert.equal(getDb().data.pendingPushes.length, 0);
+    });
+    await t.test('Manual repository scan reports a clean commit and repeated scans', async () => {
+      const github = { repos: {
+        get: async () => ({ data: { default_branch: 'develop' } }),
+        getCommit: async options => { assert.equal(options.ref, 'develop'); return { data: { sha: 'clean-manual-sha', commit: { author: { name: 'Tester' }, committer: { date: '2026-10-08T12:00:00Z' } } } }; },
+        getContent: async () => ({ data: { content: Buffer.from('const message = "hello";').toString('base64') } })
+      }, paginate: async () => [{ filename: 'index.js', status: 'modified' }] };
+      const result = await scanRepositoryNow('local/manual', io, github);
+      assert.equal(result.findings, 0);
+      assert.equal(result.alreadyScanned, false);
+      assert.equal(result.commit, 'clean-manual-sha');
+      assert.equal((await scanRepositoryNow('local/manual', io, github)).alreadyScanned, true);
     });
   } finally {
     axios.post = postBefore;
